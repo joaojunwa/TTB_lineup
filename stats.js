@@ -10,7 +10,6 @@ const LIVE_BP_STATS_KEY = "ttb_live_bp_player_stats_v1";
 const LIVE_BP_STATS_UPDATED_KEY = "ttb_live_bp_player_stats_updated_at";
 const LIVE_BP_STATS_REMOTE_ID = "ttb_live_bp_player_stats_global";
 const STATS_REFERENCE_RESTORE_ID = "stats-reference-2026-08-04";
-let _statsReferenceRestored = false;
 const AVG_QUALIFYING_APPEARANCES = 4;
 /* Peso do volume de AB no ranking: score = AVG × AB ÷ (AB + 8).
    Aumentado para 8 para rebaixar ainda mais AVGs perfeitos com poucos AB.
@@ -100,10 +99,12 @@ async function _fetchRemoteStats(source = "game") {
   };
 }
 
-async function _saveRemoteStats(source = "game", stats, updatedAt = new Date().toISOString(), restoreId = "") {
+async function _saveRemoteStats(source = "game", stats, updatedAt = new Date().toISOString()) {
   if (!_canUseRemoteStats()) return;
   const config = STAT_SOURCE_CONFIG[source] || STAT_SOURCE_CONFIG.game;
-  const effectiveRestoreId = restoreId || (source === "game" && _statsReferenceRestored ? STATS_REFERENCE_RESTORE_ID : "");
+  /* restore_id sempre vai junto nos stats de jogo: versões antigas do site
+     (em cache nos celulares) zeravam a tabela quando ele faltava. */
+  const restoreId = source === "game" ? STATS_REFERENCE_RESTORE_ID : "";
   const res = await fetch(_remoteStatsUrl("?on_conflict=id"), {
     method: "POST",
     headers: _remoteStatsHeaders({
@@ -112,11 +113,31 @@ async function _saveRemoteStats(source = "game", stats, updatedAt = new Date().t
     }),
     body: JSON.stringify({
       id: config.remoteId,
-      state: { stats, updated_at: updatedAt, ...(effectiveRestoreId ? { restore_id: effectiveRestoreId } : {}) },
+      state: { stats, updated_at: updatedAt, ...(restoreId ? { restore_id: restoreId } : {}) },
       updated_at: updatedAt,
     }),
   });
   if (!res.ok) throw new Error(await res.text());
+}
+
+/* Marca "edição local ainda não enviada ao banco". Só um aparelho com esse
+   flag pode sobrescrever o banco; sem ele, o banco sempre vence. Isso evita
+   que um celular com dados velhos apague correções feitas em outro lugar. */
+function _pendingKey(source = "game") {
+  const config = STAT_SOURCE_CONFIG[source] || STAT_SOURCE_CONFIG.game;
+  return `${config.updatedKey}_pending`;
+}
+
+function _hasPendingStats(source = "game") {
+  try { return localStorage.getItem(_pendingKey(source)) === "1"; }
+  catch (_) { return false; }
+}
+
+function _setPendingStats(source = "game", pending) {
+  try {
+    if (pending) localStorage.setItem(_pendingKey(source), "1");
+    else localStorage.removeItem(_pendingKey(source));
+  } catch (_) {}
 }
 
 const _remoteSaveTimers = {};
@@ -128,125 +149,46 @@ function _scheduleRemoteStatsSave(source = "game", stats) {
   const snapshot = JSON.parse(JSON.stringify(stats || {}));
   const updatedAt = new Date().toISOString();
   try { localStorage.setItem(config.updatedKey, updatedAt); } catch (_) {}
+  _setPendingStats(source, true);
   _remoteSaveTimers[source] = setTimeout(() => {
-    _saveRemoteStats(source, snapshot, updatedAt).catch((err) => console.warn("Erro ao salvar stats:", err));
+    _saveRemoteStats(source, snapshot, updatedAt)
+      .then(() => _setPendingStats(source, false))
+      .catch((err) => console.warn("Erro ao salvar stats:", err));
   }, 500);
 }
 
-function _statsTotalAb(stats = {}) {
-  return Object.values(stats).reduce((s, p) => s + (p.ab || 0), 0);
-}
-
-/* Restaura a tabela enviada em 04/08/2026 uma única vez no banco online.
-   Os IDs de Bruno e caio são personalizados (levam timestamp), então são
-   reconhecidos pelo fim do ID em vez de serem fixados aqui. */
-function _referenceStatsRestore(current = {}) {
-  const byId = {
-    "lineup-1-kevin-47":     { ab: 18, h: 7, hr: 1, bb: 4, hbp: 2, k: 1 },
-    "lineup-3-thales-31":    { ab: 18, h: 7, hr: 0, bb: 6, hbp: 0, k: 0 },
-    "lineup-7-tutu-buso-35": { ab: 16, h: 6, hr: 0, bb: 5, hbp: 0, k: 1 },
-    "lineup-2-jun-39":       { ab: 15, h: 7, hr: 0, bb: 2, hbp: 0, k: 4 },
-    "lineup-0-mikio-9":      { ab: 12, h: 5, hr: 0, bb: 1, hbp: 1, k: 0 },
-    "bench-2-tiago-4":       { ab: 16, h: 3, hr: 0, bb: 3, hbp: 2, k: 2 },
-    "lineup-5-kenji-67":     { ab: 6,  h: 2, hr: 0, bb: 1, hbp: 0, k: 2 },
-    "bench-0-junka-2":       { ab: 6,  h: 1, hr: 0, bb: 3, hbp: 0, k: 0 },
-    "lineup-4-jamal-36":     { ab: 7,  h: 1, hr: 0, bb: 0, hbp: 0, k: 3 },
-    "bench-1-naoi-6":        { ab: 7,  h: 1, hr: 0, bb: 0, hbp: 3, k: 3 },
-    "lineup-6-liminha-20":   { ab: 5,  h: 0, hr: 0, bb: 4, hbp: 0, k: 2 },
-    "bench-3-piki-23":       { ab: 3,  h: 2, hr: 0, bb: 0, hbp: 0, k: 0 },
-    "bench-6-hamtaro-sn":    { ab: 2,  h: 1, hr: 0, bb: 0, hbp: 0, k: 0 },
-  };
-  const restored = Object.fromEntries(Object.entries(byId).map(([id, stat]) => [id, _normalizeStat(stat)]));
-  Object.keys(current).forEach((id) => {
-    if (/-bruno$/i.test(id)) restored[id] = _normalizeStat({ ab: 6, h: 3, hr: 0, bb: 1, hbp: 0, k: 1 });
-    if (/-caio$/i.test(id))  restored[id] = _normalizeStat({ ab: 9, h: 1, hr: 0, bb: 2, hbp: 0, k: 4 });
-  });
-  return restored;
-}
-
+/* Sincronização: o banco é a fonte da verdade.
+   - Edição local pendente e mais nova que o banco → envia o local.
+   - Caso contrário → aceita o banco como está.
+   Nunca soma local + banco (isso duplicava AB/H entre aparelhos). */
 async function _syncRemoteStats(source = "game") {
   if (!_canUseRemoteStats()) return;
   const config = STAT_SOURCE_CONFIG[source] || STAT_SOURCE_CONFIG.game;
   try {
     const remote = await _fetchRemoteStats(source);
-    if (source === "game" && remote?.restoreId === STATS_REFERENCE_RESTORE_ID) {
-      _statsReferenceRestored = true;
-    }
     const localStats = _loadSourceStats(source);
     const localUpdated = localStorage.getItem(config.updatedKey) || "";
+    const localHasStats = Object.keys(localStats).length > 0;
+    const remoteHasStats = Object.keys(remote?.stats || {}).length > 0;
+    const pending = _hasPendingStats(source);
 
-    if (source === "game" && remote?.restoreId !== STATS_REFERENCE_RESTORE_ID) {
-      const restored = _referenceStatsRestore({ ...(remote?.stats || {}), ...localStats });
-      const restoredAt = new Date().toISOString();
-      _saveSourceStats(source, restored, { remote: false, touch: false, updatedAt: restoredAt });
-      _statsReferenceRestored = true;
-      await _saveRemoteStats(source, restored, restoredAt, STATS_REFERENCE_RESTORE_ID);
+    if (remoteHasStats) {
+      const localIsNewer = pending && localHasStats && localUpdated && (!remote.updatedAt || localUpdated > remote.updatedAt);
+      if (localIsNewer) {
+        await _saveRemoteStats(source, localStats, localUpdated);
+        _setPendingStats(source, false);
+        return;
+      }
+      _saveSourceStats(source, remote.stats, { remote: false, touch: false, updatedAt: remote.updatedAt });
+      _setPendingStats(source, false);
       renderStatsPage();
       return;
     }
-    const remoteHasStats = Object.keys(remote?.stats || {}).length > 0;
-    const localHasStats = Object.keys(localStats).length > 0;
 
-    if (remoteHasStats) {
-      const localAbTotal  = _statsTotalAb(localStats);
-      const remoteAbTotal = _statsTotalAb(remote.stats);
-      const localPlayers  = Object.keys(localStats).length;
-      const remotePlayers = Object.keys(remote?.stats || {}).length;
-
-      /* Local mais novo no timestamp → nunca sobrescrever, empurra para remoto */
-      const localIsNewer = localUpdated && remote.updatedAt && localUpdated > remote.updatedAt;
-      if (localIsNewer) {
-        await _saveRemoteStats(source, localStats, localUpdated);
-        return;
-      }
-
-      /* IMPORTANTE: só faz merge (soma) quando os dois lados têm registros
-         REALMENTE distintos. Se o remoto já contém tudo que o local tem
-         (ou vice-versa), somar duplicaria os números — foi o que causou o
-         bug de "AB dobrado". Nesse caso, escolhemos o lado mais completo
-         sem somar. */
-      const remoteContainsLocal = _containsStats(remote.stats, localStats);
-      const localContainsRemote = _containsStats(localStats, remote.stats);
-
-      /* Remoto já engloba o local → aceita remoto como está */
-      if (remoteContainsLocal) {
-        _saveSourceStats(source, remote.stats, { remote: false, touch: false, updatedAt: remote.updatedAt });
-        renderStatsPage();
-        return;
-      }
-
-      /* Local já engloba o remoto → empurra local (sem somar) */
-      if (localContainsRemote) {
-        const at = localUpdated || new Date().toISOString();
-        _saveSourceStats(source, localStats, { remote: false, touch: false, updatedAt: at });
-        await _saveRemoteStats(source, localStats, at);
-        renderStatsPage();
-        return;
-      }
-
-      /* Divergência real (cada lado tem algo que o outro não tem) → aí sim
-         merge por soma, que é o comportamento correto para esse caso. */
-      const localRicher = localHasStats && (localPlayers > remotePlayers || localAbTotal > remoteAbTotal);
-      if (localRicher) {
-        const merged = _mergeStats(remote.stats, localStats);
-        const mergedAt = new Date().toISOString();
-        _saveSourceStats(source, merged, { remote: false, touch: false, updatedAt: mergedAt });
-        await _saveRemoteStats(source, merged, mergedAt);
-        renderStatsPage();
-        return;
-      }
-
-      /* Remoto mais novo e com dados iguais ou mais completos → aceita remoto */
-      if (!localHasStats || !localUpdated) {
-        _saveSourceStats(source, remote.stats, { remote: false, touch: false, updatedAt: remote.updatedAt });
-        renderStatsPage();
-        return;
-      }
-    }
-
-    /* Remoto vazio ou local mais novo — empurra local para o remoto */
+    /* Banco vazio — envia o que houver no aparelho */
     if (localHasStats) {
       await _saveRemoteStats(source, localStats, localUpdated || new Date().toISOString());
+      _setPendingStats(source, false);
     }
   } catch (err) {
     console.warn("Stats em modo local:", err);
@@ -292,25 +234,6 @@ function _combineStats(...sources) {
     Object.entries(source || {}).forEach(([id, stat]) => _addStats(combined, id, stat));
   });
   return combined;
-}
-
-function _mergeStats(base = {}, incoming = {}) {
-  const merged = {};
-  Object.entries(base || {}).forEach(([id, stat]) => {
-    merged[id] = _normalizeStat(stat);
-  });
-  Object.entries(incoming || {}).forEach(([id, stat]) => {
-    _addStats(merged, id, stat);
-  });
-  return merged;
-}
-
-function _containsStats(container = {}, incoming = {}) {
-  return Object.entries(incoming || {}).every(([id, stat]) => {
-    const current = _normalizeStat(container[id] || {});
-    const needed = _normalizeStat(stat);
-    return current.h >= needed.h && current.ab >= needed.ab && current.bb >= needed.bb && current.hbp >= needed.hbp && current.k >= needed.k && current.hr >= needed.hr;
-  });
 }
 
 function _recoverLiveBpToGameIfNeeded() {

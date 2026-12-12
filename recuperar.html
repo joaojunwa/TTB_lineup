@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Recuperar dados — TTB</title>
+    <script src="auth.js?v=4"></script>
+    <style>
+      :root { --bg:#0f1115; --card:#181b22; --text:#eef0f4; --muted:#9aa3b2; --ok:#3ecf8e; --err:#ff6b6b; --line:#2a2f3a; --accent:#f5b942; }
+      * { box-sizing: border-box; }
+      body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; padding:16px; }
+      h1 { font-size:20px; margin:0 0 4px; }
+      h2 { font-size:16px; margin:24px 0 8px; color:var(--accent); }
+      p { color:var(--muted); margin:4px 0 12px; }
+      .status { padding:12px; border-radius:10px; background:var(--card); border:1px solid var(--line); margin:12px 0; }
+      .status.ok { border-color:var(--ok); color:var(--ok); }
+      .status.err { border-color:var(--err); color:var(--err); }
+      .table-wrap { overflow-x:auto; background:var(--card); border-radius:10px; border:1px solid var(--line); }
+      table { border-collapse:collapse; width:100%; font-size:14px; }
+      th, td { padding:8px 10px; text-align:right; border-bottom:1px solid var(--line); white-space:nowrap; }
+      th:first-child, td:first-child { text-align:left; }
+      th { color:var(--muted); font-weight:600; }
+      .btns { display:flex; gap:8px; flex-wrap:wrap; margin:16px 0; }
+      button { background:var(--accent); color:#111; border:0; border-radius:10px; padding:12px 16px; font-weight:700; font-size:15px; }
+      button.secondary { background:var(--card); color:var(--text); border:1px solid var(--line); }
+      textarea { width:100%; height:160px; background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:8px; font:12px monospace; }
+      .empty { padding:12px; color:var(--muted); }
+    </style>
+  </head>
+  <body>
+    <h1>Recuperar dados deste aparelho</h1>
+    <p>Esta página lê o que ficou salvo no navegador deste celular (Softball At-Bat antigo, Treino e Stats) e envia uma cópia de segurança para o banco.</p>
+
+    <div id="uploadStatus" class="status">Procurando dados…</div>
+
+    <h2>Softball At-Bat (modo antigo)</h2>
+    <div id="softball"></div>
+
+    <h2>Treino (sessão salva)</h2>
+    <div id="treino"></div>
+
+    <div class="btns">
+      <button id="btnRetry" type="button">Enviar backup de novo</button>
+      <button id="btnShare" type="button" class="secondary">Compartilhar</button>
+      <button id="btnCopy" type="button" class="secondary">Copiar tudo</button>
+    </div>
+
+    <h2>Dados brutos</h2>
+    <textarea id="raw" readonly></textarea>
+
+    <script>
+      const DEVICE_KEY = "ttb_backup_device_id";
+
+      function esc(v) {
+        return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      }
+      function fmtAvg(n, d) {
+        if (!d) return "—";
+        return (n / d).toFixed(3).replace(/^0/, "");
+      }
+      function safeParse(raw) {
+        try { return JSON.parse(raw); } catch (_) { return raw; }
+      }
+
+      function collectLocal() {
+        const data = {};
+        try {
+          for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (!key || key === "ttb_auth") continue;
+            if (/^ttb_|softball|treino|teste/i.test(key)) data[key] = safeParse(localStorage.getItem(key));
+          }
+        } catch (_) {}
+        return data;
+      }
+
+      function deviceId() {
+        try {
+          let id = localStorage.getItem(DEVICE_KEY);
+          if (!id) {
+            id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+            localStorage.setItem(DEVICE_KEY, id);
+          }
+          return id;
+        } catch (_) {
+          return "sem-id-" + Date.now().toString(36);
+        }
+      }
+
+      const IS_AB = ["1B", "2B", "3B", "HR", "K", "OUT", "FC", "ROE"];
+      const IS_HIT = ["1B", "2B", "3B", "HR"];
+
+      function renderSoftball(list) {
+        const el = document.getElementById("softball");
+        if (!Array.isArray(list) || list.length === 0) {
+          el.innerHTML = '<div class="empty">Nenhum at-bat de softball encontrado neste aparelho.</div>';
+          return;
+        }
+        const by = {};
+        list.forEach((r) => {
+          const name = String(r.batter || "?").trim();
+          const key = name.toLowerCase();
+          const s = by[key] || (by[key] = { name, pa: 0, ab: 0, h: 0, d: 0, t: 0, hr: 0, bb: 0, hbp: 0, k: 0, rbi: 0 });
+          const res = String(r.result || "").toUpperCase();
+          s.pa++;
+          if (IS_AB.includes(res)) s.ab++;
+          if (IS_HIT.includes(res)) s.h++;
+          if (res === "2B") s.d++;
+          if (res === "3B") s.t++;
+          if (res === "HR") s.hr++;
+          if (res === "BB") s.bb++;
+          if (res === "HBP") s.hbp++;
+          if (res === "K") s.k++;
+          s.rbi += Number(r.rbi) || 0;
+        });
+        const rows = Object.values(by).sort((a, b) => (b.ab ? b.h / b.ab : 0) - (a.ab ? a.h / a.ab : 0) || b.ab - a.ab);
+        const dates = list.map((r) => r.createdAt).filter(Boolean).sort();
+        const range = dates.length ? `${new Date(dates[0]).toLocaleDateString("pt-BR")} a ${new Date(dates[dates.length - 1]).toLocaleDateString("pt-BR")}` : "";
+        el.innerHTML = `
+          <p>${list.length} at-bats ${range ? "· " + esc(range) : ""}</p>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Rebatedora</th><th>PA</th><th>AB</th><th>H</th><th>2B</th><th>3B</th><th>HR</th><th>BB</th><th>HBP</th><th>K</th><th>RBI</th><th>AVG</th><th>OBP</th></tr></thead>
+            <tbody>${rows.map((s) => `<tr><td>${esc(s.name)}</td><td>${s.pa}</td><td>${s.ab}</td><td>${s.h}</td><td>${s.d}</td><td>${s.t}</td><td>${s.hr}</td><td>${s.bb}</td><td>${s.hbp}</td><td>${s.k}</td><td>${s.rbi}</td><td>${fmtAvg(s.h, s.ab)}</td><td>${fmtAvg(s.h + s.bb + s.hbp, s.pa)}</td></tr>`).join("")}</tbody>
+          </table></div>`;
+      }
+
+      function renderTreino(state) {
+        const el = document.getElementById("treino");
+        const batters = state && Array.isArray(state.batters) ? state.batters : [];
+        if (batters.length === 0) {
+          el.innerHTML = '<div class="empty">Nenhuma sessão de Treino salva neste aparelho.</div>';
+          return;
+        }
+        el.innerHTML = `
+          ${state.updatedAt ? `<p>Última atualização: ${esc(new Date(state.updatedAt).toLocaleString("pt-BR"))}</p>` : ""}
+          <div class="table-wrap"><table>
+            <thead><tr><th>Rebatedor(a)</th><th>PA</th><th>AB</th><th>H</th><th>HR</th><th>BB</th><th>HBP</th><th>K</th><th>AVG</th></tr></thead>
+            <tbody>${batters.map((b) => {
+              /* No Treino, AB já é o AB oficial (PA é separado) — igual a treinoOfficialAb() */
+              const official = Math.max(0, b.ab || 0);
+              return `<tr><td>${esc(b.name)}</td><td>${b.pa || 0}</td><td>${b.ab || 0}</td><td>${b.h || 0}</td><td>${b.hr || 0}</td><td>${b.bb || 0}</td><td>${b.hbp || 0}</td><td>${b.k || 0}</td><td>${fmtAvg((b.h || 0) + (b.hr || 0), official)}</td></tr>`;
+            }).join("")}</tbody>
+          </table></div>`;
+      }
+
+      const local = collectLocal();
+      const payload = {
+        captured_at: new Date().toISOString(),
+        user_agent: navigator.userAgent,
+        page: location.href,
+        data: local,
+      };
+      const rawText = JSON.stringify(payload, null, 2);
+      document.getElementById("raw").value = rawText;
+      renderSoftball(local.ttb_softball_atbats);
+      renderTreino(local.ttb_treino_dia_v1);
+
+      async function upload() {
+        const status = document.getElementById("uploadStatus");
+        const keys = Object.keys(local);
+        if (keys.length === 0) {
+          status.className = "status err";
+          status.textContent = "Nenhum dado do TTB encontrado neste navegador. Confira se é o mesmo celular e o mesmo navegador em que você anotou.";
+          return;
+        }
+        status.className = "status";
+        status.textContent = "Enviando backup para o banco…";
+        const id = "ttb_backup_local_" + deviceId();
+        try {
+          const res = await fetch(`${AUTH_SUPABASE_URL}/rest/v1/jogos?on_conflict=id`, {
+            method: "POST",
+            headers: {
+              apikey: AUTH_SUPABASE_KEY,
+              Authorization: `Bearer ${AUTH_SUPABASE_KEY}`,
+              "Content-Type": "application/json",
+              Prefer: "resolution=merge-duplicates,return=minimal",
+            },
+            body: JSON.stringify({ id, state: payload, updated_at: payload.captured_at }),
+          });
+          if (!res.ok) throw new Error(await res.text());
+          status.className = "status ok";
+          status.textContent = `Backup enviado (${keys.length} itens). Pode avisar que já foi!`;
+        } catch (err) {
+          status.className = "status err";
+          status.textContent = "Não consegui enviar: " + (err.message || err) + ". Use o botão Compartilhar ou Copiar tudo.";
+        }
+      }
+
+      document.getElementById("btnRetry").addEventListener("click", upload);
+      document.getElementById("btnCopy").addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(rawText); alert("Copiado!"); }
+        catch (_) { const t = document.getElementById("raw"); t.select(); document.execCommand("copy"); alert("Copiado!"); }
+      });
+      document.getElementById("btnShare").addEventListener("click", async () => {
+        if (navigator.share) {
+          try { await navigator.share({ title: "Backup TTB", text: rawText }); } catch (_) {}
+        } else {
+          document.getElementById("btnCopy").click();
+        }
+      });
+
+      upload();
+    </script>
+  </body>
+</html>
